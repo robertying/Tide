@@ -1,31 +1,38 @@
+import CoreGraphics
 import Foundation
 import IOKit
 import IOKit.pwr_mgt
+import os
 
 /// Dims external displays when there is no mouse/keyboard input, and restores them on activity.
-/// After `dim.after` seconds idle it fades to `dim.factor` of the current brightness.
+/// After `dim.after` seconds idle it fades each display to `dim.factor` of its current brightness.
 /// It does not dim while an app holds the display awake (video, calls), and does not restore
 /// over a brightness change the user made while dimmed.
 final class Dimmer {
     private let lock = NSLock()
     private var stopped = false
+    /// Set on quit, outside `lock`: a fade in progress jumps to its end so `stop()` doesn't wait for it.
+    private let quitting = OSAllocatedUnfairLock(initialState: false)
+
+    typealias Levels = [CGDirectDisplayID: Float]
 
     // State below is only touched with `lock` held.
     private var dimmed = false
     private var held = false            // user changed brightness; don't dim again until next activity
-    private var saved: Float = 0.7      // level to restore to
-    private var expected: Float = 0     // last level this module set
-    private var dimLevel: Float = 0     // level of the last dim
+    private var saved = Levels()        // per display: level to restore to
+    private var expected = Levels()     // per display: last level this module set
+    private var dimLevel = Levels()     // per display: level of the last dim
     private var verifyUntil: TimeInterval = 0  // after a restore, watch until then for the display falling back
     private var recovering = false
     private var blockedAt: TimeInterval?  // last poll that saw an app keeping the display awake
 
     /// Copy of the loop state for the menu, behind its own lock so reading it never waits on a fade.
-    private struct Snapshot { var dimmed = false, held = false, recovering = false, saved: Float = 0 }
+    private struct Snapshot { var dimmed = false, held = false, recovering = false, saved: [Float] = [] }
     private let snapLock = NSLock()
     private var snap = Snapshot()
 
     /// Brightness to return to, kept while dimmed so a run that dies dimmed can be undone by the next one.
+    /// One "display-id level" line per display (an older version wrote a single level for all displays).
     static let stateFile: URL = {
         let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Tide")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -36,7 +43,7 @@ final class Dimmer {
     var status: String {
         snapLock.lock(); let s = snap; snapLock.unlock()
         if s.recovering { return "Restoring brightness…" }
-        if s.dimmed { return "Dimmed, restores to \(pct(s.saved))" }
+        if s.dimmed { return "Dimmed, restores to \(s.saved.map(pct).joined(separator: ", "))" }
         if !Settings.dimEnabled { return "Off" }
         if let paused = Settings.pausedUntil {
             return "Paused until \(paused.formatted(date: Calendar.current.isDateInToday(paused) ? .omitted : .abbreviated, time: .shortened))"
@@ -49,7 +56,8 @@ final class Dimmer {
 
     private func publish() {
         snapLock.lock()
-        snap = Snapshot(dimmed: dimmed, held: held, recovering: recovering, saved: saved)
+        snap = Snapshot(dimmed: dimmed, held: held, recovering: recovering,
+                        saved: saved.sorted { $0.key < $1.key }.map(\.value))
         snapLock.unlock()
     }
 
@@ -64,6 +72,7 @@ final class Dimmer {
 
     /// Called on quit/logout: restores the display if it is dimmed, since nothing else will.
     func stop() {
+        quitting.withLock { $0 = true }
         lock.lock(); defer { lock.unlock() }
         stopped = true
         if dimmed, fade(saved, Settings.dimFadeIn) {
@@ -78,12 +87,16 @@ final class Dimmer {
         DispatchQueue.global(qos: .userInitiated).async {
             self.lock.lock(); defer { self.lock.unlock() }
             guard !self.dimmed else { return DispatchQueue.main.async { completion("Already dimmed") } }
-            guard let cur = Brightness.get() else { return DispatchQueue.main.async { completion("No controllable external display") } }
-            guard case .success = Brightness.fade(to: cur * Settings.dimFactor, seconds: Settings.dimFadeOut) else {
+            let cur = Brightness.levels()
+            guard !cur.isEmpty else { return DispatchQueue.main.async { completion("No controllable external display") } }
+            let factor = Settings.dimFactor
+            guard case .success = Brightness.fade(to: cur.mapValues { $0 * factor }, seconds: Settings.dimFadeOut,
+                                                  hurry: self.isQuitting) else {
+                _ = Brightness.fade(to: cur, seconds: 0)
                 return DispatchQueue.main.async { completion("Could not set brightness") }
             }
-            Thread.sleep(forTimeInterval: 1.5)
-            _ = Brightness.fade(to: cur, seconds: Settings.dimFadeIn)
+            for _ in 0..<15 where !self.isQuitting() { Thread.sleep(forTimeInterval: 0.1) }
+            _ = Brightness.fade(to: cur, seconds: Settings.dimFadeIn, hurry: self.isQuitting)
             DispatchQueue.main.async { completion(nil) }
         }
     }
@@ -102,6 +115,7 @@ final class Dimmer {
     }
 
     private func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+    private func isQuitting() -> Bool { quitting.withLock { $0 } }
 
     /// One poll. Returns how long to sleep before the next one.
     private func tick() -> TimeInterval {
@@ -116,10 +130,15 @@ final class Dimmer {
 
         // Waking from display sleep, the set can be accepted and then overwritten with the old dimmed value.
         // For a short while after a restore, put the brightness back if it falls back to the dim level.
-        if !dimmed, now() < verifyUntil, let cur = Brightness.get(),
-           abs(cur - dimLevel) < 0.02, saved - cur > 0.02 {
-            log("display fell back to \(fmt(cur)), restoring \(fmt(saved)) again")
-            _ = fade(saved, Settings.dimFadeIn)
+        if !dimmed, now() < verifyUntil {
+            let fell = Brightness.levels().filter { id, cur in
+                guard let dim = dimLevel[id], let back = saved[id] else { return false }
+                return abs(cur - dim) < 0.02 && back - cur > 0.02
+            }
+            if !fell.isEmpty {
+                log("display fell back to \(fmt(fell)), restoring \(fmt(saved)) again")
+                _ = fade(saved.filter { fell[$0.key] != nil }, Settings.dimFadeIn)
+            }
         }
 
         let idle = Dimmer.idleSeconds()
@@ -133,18 +152,25 @@ final class Dimmer {
         let quiet = Double(idle) >= Double(limit) && sinceBlocked >= Double(limit)
 
         if dimmed {
-            if let cur = Brightness.get(), abs(cur - expected) > 0.02 {
+            let cur = Brightness.levels()
+            let changed = cur.filter { id, v in expected[id].map { abs(v - $0) > 0.02 } ?? false }
+            if !changed.isEmpty {
+                // Keep the user's change on that display; put any other dimmed display back.
+                let others = saved.filter { cur[$0.key] != nil && changed[$0.key] == nil }
+                if !others.isEmpty { _ = fade(others, Settings.dimFadeIn) }
                 dimmed = false
                 held = true
                 removeState()
-                log("brightness changed manually (\(fmt(cur))), not restoring")
+                log("brightness changed manually (\(fmt(changed))), not restoring it")
             } else if idle < limit || blocked || !enabled || paused != nil {
                 restore()
             }
         } else if enabled, paused == nil, !held, quiet {
-            if let cur = Brightness.get() {
+            let cur = Brightness.levels()
+            if !cur.isEmpty {
                 saved = cur
-                let warn = saved * Settings.dimFactor
+                let factor = Settings.dimFactor
+                let warn = saved.mapValues { $0 * factor }
                 expected = saved
                 dimLevel = warn
                 writeState(saved)
@@ -164,10 +190,10 @@ final class Dimmer {
     // MARK: Actions (lock held)
 
     @discardableResult
-    private func fade(_ level: Float, _ seconds: Double) -> Bool {
-        let target = (level * 1000).rounded() / 1000
-        guard case .success = Brightness.fade(to: target, seconds: seconds) else { return false }
-        expected = target
+    private func fade(_ levels: Levels, _ seconds: Double) -> Bool {
+        let target = levels.mapValues { ($0 * 1000).rounded() / 1000 }
+        guard case .success = Brightness.fade(to: target, seconds: seconds, hurry: isQuitting) else { return false }
+        expected.merge(target) { $1 }
         return true
     }
 
@@ -182,17 +208,35 @@ final class Dimmer {
 
     /// A previous run died while dimmed: put the display back. Returns false while the display is unavailable.
     private func recover() -> Bool {
-        let prev = (try? String(contentsOf: Dimmer.stateFile, encoding: .utf8))
-            .flatMap { Float($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        guard let cur = Brightness.get() else { return false }
-        if let prev, prev - cur > 0.02, fade(prev, Settings.dimFadeIn) {
+        let cur = Brightness.levels()
+        guard !cur.isEmpty else { return false }
+        let prev = readState(displays: Array(cur.keys)).filter { id, v in cur[id].map { v - $0 > 0.02 } ?? false }
+        if !prev.isEmpty, fade(prev, Settings.dimFadeIn) {
             log("recovered \(fmt(prev)) left dimmed by a previous run")
         }
         removeState()
         return true
     }
 
-    private func writeState(_ v: Float) { try? fmt(v).write(to: Dimmer.stateFile, atomically: true, encoding: .utf8) }
+    private func writeState(_ v: Levels) {
+        let text = v.sorted { $0.key < $1.key }.map { "\($0.key) \(fmt($0.value))" }.joined(separator: "\n")
+        try? text.write(to: Dimmer.stateFile, atomically: true, encoding: .utf8)
+    }
+
+    /// Saved levels by display. A file from before per-display levels holds one number, applied to `displays`.
+    private func readState(displays: [CGDirectDisplayID]) -> Levels {
+        guard let text = try? String(contentsOf: Dimmer.stateFile, encoding: .utf8) else { return [:] }
+        let lines = text.split(whereSeparator: \.isNewline)
+        if lines.count == 1, let v = Float(lines[0].trimmingCharacters(in: .whitespaces)) {
+            return Dictionary(uniqueKeysWithValues: displays.map { ($0, v) })
+        }
+        var out = Levels()
+        for line in lines {
+            let parts = line.split(separator: " ")
+            if parts.count == 2, let id = CGDirectDisplayID(parts[0]), let v = Float(parts[1]) { out[id] = v }
+        }
+        return out
+    }
     private func removeState() { try? FileManager.default.removeItem(at: Dimmer.stateFile) }
 
     // MARK: System queries
@@ -221,6 +265,9 @@ final class Dimmer {
         seconds % 60 == 0 ? "\(seconds / 60) min" : seconds > 60 ? "\(seconds / 60) min \(seconds % 60) s" : "\(seconds) s"
     }
     private func fmt(_ v: Float) -> String { String(format: "%.3f", v) }
+    private func fmt(_ v: Levels) -> String {
+        v.count == 1 ? fmt(v.first!.value) : v.sorted { $0.key < $1.key }.map { "\($0.key): \(fmt($0.value))" }.joined(separator: ", ")
+    }
     private func pct(_ v: Float) -> String { "\(Int((v * 100).rounded()))%" }
     private func log(_ s: String) { Log.write("dim", s) }
 }

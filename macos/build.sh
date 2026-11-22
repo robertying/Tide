@@ -20,10 +20,10 @@ cp "$DIR/Tide.icns" "$APP/Contents/Resources/Tide.icns"
 # (an ad-hoc signature changes every build, and macOS then drops the grant).
 IDENTITY=$(security find-identity -v -p codesigning | sed -nE 's/.*"(Apple Development: [^"]+)".*/\1/p' | head -1)
 if [[ -n "$IDENTITY" ]]; then
-  codesign --force --identifier "$BUNDLE_ID" --sign "$IDENTITY" "$APP"
+  codesign --force --options runtime --identifier "$BUNDLE_ID" --sign "$IDENTITY" "$APP"
   echo "Signed with $IDENTITY"
 else
-  codesign --force --identifier "$BUNDLE_ID" --sign - "$APP"
+  codesign --force --options runtime --identifier "$BUNDLE_ID" --sign - "$APP"
   echo "No Apple Development certificate found; ad-hoc signed (re-grant Accessibility after each rebuild)."
 fi
 

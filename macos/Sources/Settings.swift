@@ -104,45 +104,71 @@ enum Secret: String, CaseIterable {
 
 enum Keychain {
     static let service = "io.ruiying.Tide"
+    /// Guards `cache` only. It is never held across a Security call, which can wait on a Keychain prompt,
+    /// so a reader of a cached value (the event tap, on the main thread) never waits behind one.
     private static let lock = NSLock()
     private static var cache: [Secret: String?] = [:]
 
+    private static func base(_ s: Secret) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
+         kSecAttrAccount as String: s.rawValue]
+    }
+
+    /// The stored value, or nil if there is none or it can't be read. Only a definite answer (found or not
+    /// found) is cached, so a denied or failed read is tried again next time.
     static func get(_ s: Secret) -> String? {
-        lock.lock(); defer { lock.unlock() }
-        if let cached = cache[s] { return cached }
+        lock.lock()
+        if let cached = cache[s] { lock.unlock(); return cached }
+        lock.unlock()
+
+        var q = base(s)
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: AnyObject?
-        let q: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: s.rawValue,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var value: String?
-        if SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess, let data = result as? Data {
-            value = String(data: data, encoding: .utf8).flatMap { $0.isEmpty ? nil : $0 }
+        let status = SecItemCopyMatching(q as CFDictionary, &result)
+        let value: String?
+        switch status {
+        case errSecSuccess:
+            value = (result as? Data).flatMap { String(data: $0, encoding: .utf8) }.flatMap { $0.isEmpty ? nil : $0 }
+        case errSecItemNotFound:
+            value = nil
+        default:
+            Log.write("settings", "Keychain read of \(s.rawValue) failed: \(status)")
+            return nil
         }
-        cache[s] = value
+        lock.lock()
+        // A `set` that finished meanwhile is newer than what was read.
+        if cache.index(forKey: s) == nil { cache[s] = .some(value) }
+        lock.unlock()
         return value
     }
 
-    /// Stores the value, or removes the item when it is nil or empty.
-    static func set(_ s: Secret, _ value: String?) {
-        lock.lock(); defer { lock.unlock() }
-        let base: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: s.rawValue,
-        ]
-        SecItemDelete(base as CFDictionary)
+    /// Stores the value, or removes the item when it is nil or empty. Returns false if the Keychain
+    /// refused; the stored item is then unchanged.
+    @discardableResult
+    static func set(_ s: Secret, _ value: String?) -> Bool {
         let v = value.flatMap { $0.isEmpty ? nil : $0 }
+        let status: OSStatus
         if let v {
-            var add = base
-            add[kSecValueData as String] = Data(v.utf8)
-            add[kSecAttrLabel as String] = "Tide (\(s.rawValue))"
-            let status = SecItemAdd(add as CFDictionary, nil)
-            if status != errSecSuccess { Log.write("settings", "Keychain save of \(s.rawValue) failed: \(status)") }
+            // Update in place, so a failed save can't leave the secret deleted.
+            let data = Data(v.utf8)
+            var st = SecItemUpdate(base(s) as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+            if st == errSecItemNotFound {
+                var add = base(s)
+                add[kSecValueData as String] = data
+                add[kSecAttrLabel as String] = "Tide (\(s.rawValue))"
+                st = SecItemAdd(add as CFDictionary, nil)
+            }
+            status = st
+        } else {
+            let st = SecItemDelete(base(s) as CFDictionary)
+            status = st == errSecItemNotFound ? errSecSuccess : st
         }
-        cache[s] = v
+        lock.lock()
+        if status == errSecSuccess { cache[s] = .some(v) } else { cache.removeValue(forKey: s) }
+        lock.unlock()
+        if status != errSecSuccess { Log.write("settings", "Keychain save of \(s.rawValue) failed: \(status)") }
+        return status == errSecSuccess
     }
 }

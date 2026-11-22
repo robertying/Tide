@@ -150,6 +150,9 @@ struct SoundbarSettings: View {
     @State private var outputs: [String] = []
     @State private var testing = false
     @State private var testResult: (ok: Bool, text: String)?
+    @State private var saveError: String?
+    private enum Field { case password, totp }
+    @FocusState private var focus: Field?
 
     var body: some View {
         Form {
@@ -175,10 +178,18 @@ struct SoundbarSettings: View {
             Section {
                 TextField(text: $url, prompt: Text(verbatim: "http://hostname:8581")) { Text("Address") }
                 TextField("Username", text: $user)
+                // Saved when the field is left or submitted, not per keystroke: each save resets the
+                // Homebridge login, and a half-typed password would be tried against Homebridge.
                 SecureField("Password", text: $password)
-                    .onChange(of: password) { _, v in Keychain.set(.password, v) }
+                    .focused($focus, equals: .password)
+                    .onSubmit(saveSecrets)
                 SecureField(text: $totp, prompt: Text(verbatim: "Optional")) { Text("Two-Factor Secret") }
-                    .onChange(of: totp) { _, v in Keychain.set(.totp, v.trimmingCharacters(in: .whitespaces)) }
+                    .focused($focus, equals: .totp)
+                    .onSubmit(saveSecrets)
+                if let saveError {
+                    Label { Text(verbatim: saveError) } icon: { Image(systemName: "xmark.octagon.fill") }
+                        .foregroundStyle(.red)
+                }
                 HStack {
                     Button(testing ? "Testing…" : "Test Connection") { test() }
                         .disabled(testing || url.isEmpty || user.isEmpty || password.isEmpty)
@@ -221,6 +232,21 @@ struct SoundbarSettings: View {
         }
         .formStyle(.grouped)
         .onAppear { outputs = outputDeviceNames() }
+        .onChange(of: focus) { _, _ in saveSecrets() }
+        .onDisappear(perform: saveSecrets)
+    }
+
+    /// Writes the password and two-factor secret to the Keychain if they changed.
+    private func saveSecrets() {
+        var failed: [String] = []
+        if password != (Keychain.get(.password) ?? ""), !Keychain.set(.password, password) {
+            failed.append("password")
+        }
+        let secret = totp.trimmingCharacters(in: .whitespaces)
+        if secret != (Keychain.get(.totp) ?? ""), !Keychain.set(.totp, secret) {
+            failed.append("two-factor secret")
+        }
+        saveError = failed.isEmpty ? nil : "Couldn’t save the \(failed.joined(separator: " and ")) to the Keychain"
     }
 
     /// Current output devices, plus the saved choice if it isn't one of them (unplugged, or a partial name).
@@ -229,6 +255,7 @@ struct SoundbarSettings: View {
     }
 
     private func test() {
+        saveSecrets()
         testing = true
         testResult = nil
         DispatchQueue.global(qos: .userInitiated).async {
@@ -239,7 +266,7 @@ struct SoundbarSettings: View {
                 case .success(let v):
                     testResult = (true, "Connected, volume \(v)")
                 case .failure(let e):
-                    testResult = (false, "\(e)")
+                    testResult = (false, Homebridge.describe(e))
                 }
             }
         }

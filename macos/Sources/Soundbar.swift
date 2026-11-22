@@ -5,6 +5,7 @@ import AppKit
 import CoreAudio
 import CryptoKit
 import Foundation
+import os
 
 private func log(_ s: String) { Log.write("soundbar", s) }
 
@@ -32,8 +33,7 @@ func deviceName(_ id: AudioDeviceID) -> String? {
     return n.takeRetainedValue() as String
 }
 
-/// Names of all audio devices that can play sound, for the Settings picker.
-func outputDeviceNames() -> [String] {
+func audioDeviceIDs() -> [AudioDeviceID] {
     var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
                                           mScope: kAudioObjectPropertyScopeGlobal,
                                           mElement: kAudioObjectPropertyElementMain)
@@ -43,8 +43,13 @@ func outputDeviceNames() -> [String] {
     var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
     guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr
     else { return [] }
+    return Array(ids.prefix(Int(size) / MemoryLayout<AudioDeviceID>.size))
+}
+
+/// Names of all audio devices that can play sound, for the Settings picker.
+func outputDeviceNames() -> [String] {
     var names: [String] = []
-    for id in ids {
+    for id in audioDeviceIDs() {
         var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
                                                  mScope: kAudioDevicePropertyScopeOutput,
                                                  mElement: kAudioObjectPropertyElementMain)
@@ -59,17 +64,8 @@ func outputDeviceNames() -> [String] {
 /// Name of a matching device that an app holds exclusively (hog mode), e.g. Music.app doing
 /// HDMI passthrough. macOS moves the default output elsewhere while that happens.
 func hoggedSoundbarDevice() -> String? {
-    var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
-                                          mScope: kAudioObjectPropertyScopeGlobal,
-                                          mElement: kAudioObjectPropertyElementMain)
-    var size: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr
-    else { return nil }
-    var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
-    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr
-    else { return nil }
     let match = Settings.sbDevice
-    for id in ids {
+    for id in audioDeviceIDs() {
         guard let name = deviceName(id), name.localizedCaseInsensitiveContains(match) else { continue }
         var hog: pid_t = -1
         var hogAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyHogMode,
@@ -89,6 +85,47 @@ func soundbarIsActive() -> Bool {
     return hoggedSoundbarDevice() != nil
 }
 
+/// `soundbarIsActive()`, kept current by CoreAudio listeners on a background queue, so the event tap
+/// and the menu never query CoreAudio (or wait on a slow coreaudiod) on the main thread.
+enum OutputWatch {
+    private static let queue = DispatchQueue(label: "tide.soundbar.output")
+    private static let state = OSAllocatedUnfairLock(initialState: false)
+    // queue only
+    private static var hogWatched = Set<AudioDeviceID>()
+    private static var device = ""
+
+    static var active: Bool { state.withLock { $0 } }
+
+    static func start() {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        for selector in [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices] {
+            var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                  mElement: kAudioObjectPropertyElementMain)
+            AudioObjectAddPropertyListenerBlock(system, &addr, queue) { _, _ in refresh() }
+        }
+        // The TV output picked in Settings.
+        NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: nil) { _ in
+            queue.async { if Settings.sbDevice != device { refresh() } }
+        }
+        queue.async { refresh() }
+    }
+
+    /// On `queue`.
+    private static func refresh() {
+        device = Settings.sbDevice
+        // An app taking a device exclusively (Music passthrough) changes hog mode, not the default output.
+        for id in audioDeviceIDs() where !hogWatched.contains(id) {
+            var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyHogMode, mScope: kAudioObjectPropertyScopeGlobal,
+                                                  mElement: kAudioObjectPropertyElementMain)
+            if AudioObjectAddPropertyListenerBlock(id, &addr, queue, { _, _ in refresh() }) == noErr {
+                hogWatched.insert(id)
+            }
+        }
+        let now = soundbarIsActive()
+        state.withLock { $0 = now }
+    }
+}
+
 // MARK: - TOTP
 
 /// RFC 6238 one-time codes, from a base32 secret or an otpauth:// URL.
@@ -104,9 +141,19 @@ struct TOTP {
             let q = Dictionary((comps.queryItems ?? []).map { ($0.name.lowercased(), $0.value ?? "") },
                                uniquingKeysWith: { a, _ in a })
             secret = q["secret"] ?? ""
-            if let d = q["digits"].flatMap(Int.init) { digits = d }
-            if let p = q["period"].flatMap(Double.init), p > 0 { period = p }
-            if let a = q["algorithm"], !a.isEmpty { algorithm = a.uppercased() }
+            // Out-of-range values would trap in `code()`, so reject the link rather than guess.
+            if let d = q["digits"], !d.isEmpty {
+                guard let n = Int(d), (6...8).contains(n) else { return nil }
+                digits = n
+            }
+            if let p = q["period"], !p.isEmpty {
+                guard let n = Double(p), (1...3600).contains(n) else { return nil }
+                period = n
+            }
+            if let a = q["algorithm"], !a.isEmpty {
+                guard ["SHA1", "SHA256", "SHA512"].contains(a.uppercased()) else { return nil }
+                algorithm = a.uppercased()
+            }
         }
         guard let k = TOTP.base32Decode(secret), !k.isEmpty else { return nil }
         key = k
@@ -141,7 +188,8 @@ struct TOTP {
         let offset = Int(mac[mac.count - 1] & 0x0F)
         let bin = (UInt32(mac[offset] & 0x7F) << 24) | (UInt32(mac[offset + 1]) << 16)
             | (UInt32(mac[offset + 2]) << 8) | UInt32(mac[offset + 3])
-        let mod = UInt32(pow(10.0, Double(digits)))
+        var mod: UInt32 = 1
+        for _ in 0..<digits { mod *= 10 }
         return String(format: "%0\(digits)u", bin % mod)
     }
 
@@ -149,7 +197,11 @@ struct TOTP {
 
     /// Homebridge rejects (and logs) a code that was already used, so remember the last time step
     /// used by any Tide process and wait for a new one instead of reusing it.
-    static let usedStepFile = URL(fileURLWithPath: "/tmp/tide.otp-step")
+    static let usedStepFile: URL = {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/io.ruiying.Tide")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("otp-step")
+    }()
 
     func freshCode() -> String {
         let last = (try? String(contentsOf: TOTP.usedStepFile, encoding: .utf8))
@@ -190,7 +242,22 @@ enum Homebridge {
     struct HTTPError: Error, CustomStringConvertible {
         let status: Int
         let body: String
-        var description: String { status == 0 ? body : "HTTP \(status): \(body.prefix(200))" }
+        var description: String {
+            if status == 0 { return body }
+            if status == 401 { return "Homebridge rejected the login (HTTP 401)" }
+            // Homebridge errors are JSON with a "message"; show that instead of the raw body.
+            if let json = try? JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any],
+               let m = json["message"] as? String, !m.isEmpty {
+                return "\(m) (HTTP \(status))"
+            }
+            return "HTTP \(status): \(body.prefix(200))"
+        }
+    }
+
+    /// Short, readable text for an error, for the menu and the Settings window.
+    static func describe(_ error: Error) -> String {
+        if let e = error as? HTTPError { return e.description }
+        return error.localizedDescription
     }
 
     private static func syncConfig() {
@@ -204,7 +271,8 @@ enum Homebridge {
         }
     }
 
-    private static func request(_ method: String, _ path: String, body: Any? = nil, auth: Bool = true) throws -> Any? {
+    private static func request(_ method: String, _ path: String, body: Any? = nil, auth: Bool = true,
+                                retried: Bool = false) throws -> Any? {
         guard !Settings.sbURL.isEmpty, let url = URL(string: Settings.sbURL + path) else {
             throw HTTPError(status: 0, body: "Homebridge address isn't set")
         }
@@ -225,10 +293,11 @@ enum Homebridge {
         if let e = result.2 { throw e }
         let status = (result.1 as? HTTPURLResponse)?.statusCode ?? 0
         let data = result.0 ?? Data()
-        if status == 401 && auth {
-            token = nil // expired: log in once more and retry
+        if status == 401 && auth && !retried {
+            // Expired: log in once more and retry. A second 401 with a fresh token falls through to the error below.
+            token = nil
             try login()
-            return try request(method, path, body: body, auth: true)
+            return try request(method, path, body: body, auth: true, retried: true)
         }
         guard (200..<300).contains(status) else {
             throw HTTPError(status: status, body: String(data: data, encoding: .utf8) ?? "")
@@ -271,17 +340,22 @@ enum Homebridge {
         }
         let name = Settings.sbAccessory
         let wanted = name.lowercased()
-        for acc in list {
-            let names = [acc["serviceName"], (acc["accessoryInformation"] as? [String: Any])?["Name"]]
+        func names(_ acc: [String: Any]) -> [String] {
+            [acc["serviceName"], (acc["accessoryInformation"] as? [String: Any])?["Name"]]
                 .compactMap { ($0 as? String)?.lowercased() }
-            guard names.contains(where: { $0 == wanted }) || names.contains(where: { $0.contains(wanted) }),
-                  let id = acc["uniqueId"] as? String,
-                  let chars = acc["serviceCharacteristics"] as? [[String: Any]] else { continue }
-            for t in levelTypes {
-                if let c = chars.first(where: { ($0["type"] as? String) == t }) {
-                    target = (id, t)
-                    lastOn = (chars.first(where: { ($0["type"] as? String) == "On" })?["value"] as? NSNumber)?.boolValue
-                    return (c["value"] as? NSNumber)?.intValue ?? 0
+        }
+        // An exact name anywhere in the list wins over a partial one ("Soundbar Volume" over "Soundbar Volume Boost").
+        let matches: [(String) -> Bool] = [{ $0 == wanted }, { $0.contains(wanted) }]
+        for match in matches {
+            for acc in list where names(acc).contains(where: match) {
+                guard let id = acc["uniqueId"] as? String,
+                      let chars = acc["serviceCharacteristics"] as? [[String: Any]] else { continue }
+                for t in levelTypes {
+                    if let c = chars.first(where: { ($0["type"] as? String) == t }) {
+                        target = (id, t)
+                        lastOn = (chars.first(where: { ($0["type"] as? String) == "On" })?["value"] as? NSNumber)?.boolValue
+                        return (c["value"] as? NSNumber)?.intValue ?? 0
+                    }
                 }
             }
         }
@@ -297,7 +371,7 @@ enum Homebridge {
             lastError = nil
             return .success(v)
         } catch {
-            lastError = "\(error)"
+            lastError = describe(error)
             log("get failed: \(error)")
             return .failure(error)
         }
@@ -326,12 +400,14 @@ enum Homebridge {
         return try? check().get()
     }
 
-    static func set(_ value: Int) {
+    /// Returns false if the level couldn't be set; `lastError` then says why.
+    @discardableResult
+    static func set(_ value: Int) -> Bool {
         lock.lock(); defer { lock.unlock() }
         syncConfig()
         do {
             if target == nil { _ = try lookup() }
-            guard let t = target else { return }
+            guard let t = target else { return false }
             if t.type == "RotationSpeed" || t.type == "Brightness", lastOn != (value > 0) {
                 // Fans/lights ignore the level while "off"; keep On in sync with the level.
                 _ = try? request("PUT", "/api/accessories/\(t.uniqueId)",
@@ -341,10 +417,12 @@ enum Homebridge {
             _ = try request("PUT", "/api/accessories/\(t.uniqueId)",
                             body: ["characteristicType": t.type, "value": value])
             lastError = nil
+            return true
         } catch {
-            lastError = "\(error)"
+            lastError = describe(error)
             log("set \(value) failed: \(error)")
             target = nil
+            return false
         }
     }
 }
@@ -442,7 +520,19 @@ final class HUD {
             : NSImage(systemSymbolName: "speaker.wave.3.fill", variableValue: Double(level) / 100,
                       accessibilityDescription: "Volume \(level)")
         bar.value = muted ? 0 : Double(level) / 100
+        present()
+    }
 
+    /// Shown when the soundbar couldn't be set, so a key press that did nothing doesn't look like it worked.
+    /// The menu shows the reason.
+    func showError() {
+        icon.image = NSImage(systemSymbolName: "speaker.badge.exclamationmark.fill",
+                             accessibilityDescription: "Soundbar not reachable")
+        bar.value = 0
+        present()
+    }
+
+    private func present() {
         // Top-right under the menu bar, where macOS shows its own volume HUD.
         if let screen = NSScreen.main {
             let f = screen.visibleFrame
@@ -476,8 +566,11 @@ final class VolumeController {
     var shownLevel: Int? { muted ? 0 : level }
     private var preMute = 20
     private var lastActivity = Date.distantPast
+    /// Bumped on every local change, so a resync that started before it doesn't overwrite it.
+    private var changes = 0
     // worker state (guarded by `worker`)
     private var pending: Int?
+    private var pendingFromKey = false
     private var inFlight = false
 
     private func announce() {
@@ -489,16 +582,18 @@ final class VolumeController {
         // Re-read the real value every minute while idle (in case the TV remote changed it).
         Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             guard let self, Settings.sbEnabled, Settings.sbConfigured,
-                  Date().timeIntervalSince(self.lastActivity) > 10, soundbarIsActive() else { return }
+                  Date().timeIntervalSince(self.lastActivity) > 10, OutputWatch.active else { return }
             self.resync()
         }
     }
 
     func resync(then: (() -> Void)? = nil) {
+        let started = changes
         worker.async {
             let v = Homebridge.get()
             DispatchQueue.main.async {
-                if let v {
+                // A key press or slider move while this was in flight is newer than what was read.
+                if let v, self.changes == started {
                     self.level = v
                     if v > 0 { self.muted = false }
                 }
@@ -537,7 +632,7 @@ final class VolumeController {
         }
         level = muted ? current : target
         hud.show(level: target, muted: muted)
-        send(target)
+        send(target, fromKey: true)
     }
 
     /// Sets an absolute level (menu slider).
@@ -546,12 +641,22 @@ final class VolumeController {
         let v = min(Settings.sbMax, max(0, value))
         muted = false
         level = v
-        send(v)
+        send(v, fromKey: false)
+    }
+
+    /// The soundbar didn't take a level. Forget the assumed level so the next key press reads the real one,
+    /// and for a key press swap the HUD to an error, since it already showed the new level.
+    private func sendFailed(fromKey: Bool) {
+        changes += 1
+        level = nil
+        if fromKey { hud.showError() }
     }
 
     /// Coalesces rapid changes: only the newest value is sent once the previous call returns.
-    private func send(_ value: Int) {
+    private func send(_ value: Int, fromKey: Bool) {
+        changes += 1
         worker.async {
+            self.pendingFromKey = fromKey
             self.pending = value
             guard !self.inFlight else { return }
             self.drain()
@@ -560,10 +665,13 @@ final class VolumeController {
 
     private func drain() {
         guard let v = pending else { inFlight = false; return }
+        let fromKey = pendingFromKey
         pending = nil
         inFlight = true
         DispatchQueue.global().async {
-            Homebridge.set(v)
+            if !Homebridge.set(v) {
+                DispatchQueue.main.async { self.sendFailed(fromKey: fromKey) }
+            }
             self.worker.async { self.drain() }
         }
     }
@@ -582,6 +690,7 @@ final class Soundbar {
     var tapInstalled: Bool { tap != nil }
 
     func start() {
+        OutputWatch.start()
         controller.start()
         if Settings.sbEnabled && !AXIsProcessTrusted() {
             // Ask once per launch; the Settings window also links to the right pane.
@@ -620,8 +729,11 @@ final class Soundbar {
         if !AXIsProcessTrusted() { return "Needs Accessibility permission" }
         if tap == nil { return "Relaunch to apply permission" }
         if !Settings.sbConfigured { return "Not set up" }
-        if Homebridge.lastError != nil { return "Homebridge error, see log" }
-        if soundbarIsActive() {
+        if var e = Homebridge.lastError {
+            if !e.hasPrefix("Homebridge") { e = "Homebridge: " + e }
+            return e.count > 70 ? String(e.prefix(69)) + "…" : e
+        }
+        if OutputWatch.active {
             return "Active, TV is the output"
         }
         return "Inactive, TV isn't the output"
@@ -652,7 +764,7 @@ private func tapCallback(proxy: CGEventTapProxy, type: CGEventType, cgEvent: CGE
     case NX_KEYTYPE_MUTE: key = .mute
     default: return Unmanaged.passUnretained(cgEvent)
     }
-    guard Settings.sbEnabled, Settings.sbConfigured, soundbarIsActive() else { return Unmanaged.passUnretained(cgEvent) }
+    guard Settings.sbEnabled, Settings.sbConfigured, OutputWatch.active else { return Unmanaged.passUnretained(cgEvent) }
     if isDown {
         let fine = ev.modifierFlags.contains(.shift) && ev.modifierFlags.contains(.option)
         DispatchQueue.main.async { Soundbar.shared.controller.handle(key, fine: fine) }
