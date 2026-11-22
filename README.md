@@ -19,7 +19,7 @@ Each app lives in its own folder with its own `build.sh`:
 ## macOS
 
 - **Dims idle external displays** by lowering their brightness. If you change the brightness yourself while dimmed, Tide leaves your setting alone.
-- **Volume keys control the soundbar.** When the Mac's audio goes to the TV over HDMI (and on to a soundbar over eARC), macOS can't change the volume. While the TV is the output, Tide takes over the volume keys and sets the soundbar's HomeKit accessory through the Homebridge UI API instead, with a volume HUD like the system one.
+- **Volume keys control the soundbar.** When the Mac's audio goes to the TV over HDMI (and on to a soundbar over eARC), macOS can't change the volume. While the TV is the output, Tide takes over the volume keys and sets the soundbar's HomeKit accessory through the Homebridge UI API instead, with a volume HUD like the system one. If the soundbar doesn't take a change, the HUD shows a warning icon and the menu shows Homebridge's error.
 
 ### Requirements
 
