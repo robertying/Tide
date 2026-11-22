@@ -9,3 +9,5 @@ export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 rm -rf build
 dotnet publish Tide.csproj -c Release -o build --nologo
 ls -lh build/Tide.exe
+# To compare with Get-FileHash on the PC, since the exe isn't signed.
+if command -v sha256sum >/dev/null; then sha256sum build/Tide.exe; else shasum -a 256 build/Tide.exe; fi

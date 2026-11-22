@@ -40,31 +40,49 @@ sealed class Settings {
         FadeIn = Math.Clamp(FadeIn, 0, 10);
     }
 
+    /// Writes a temporary file and swaps it in, so a crash or power loss mid-save leaves the old settings.
     public void Save() {
+        var tmp = FilePath + ".tmp";
         try {
             Directory.CreateDirectory(Log.Folder);
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(this, Json));
+            using (var f = new FileStream(tmp, FileMode.Create, FileAccess.Write)) {
+                f.Write(JsonSerializer.SerializeToUtf8Bytes(this, Json));
+                f.Flush(true);
+            }
+            File.Move(tmp, FilePath, true);
         } catch (Exception e) { Log.Write($"could not save settings: {e.Message}"); }
     }
 
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    /// Where Task Manager's Startup apps page records an entry it turned off; it leaves the Run value in place.
+    const string ApprovedKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
     const string RunValue = "Tide";
     static string RunCommand => $"\"{Environment.ProcessPath}\" --startup";
 
     public static bool LaunchAtLogin {
         get {
             using var key = Registry.CurrentUser.OpenSubKey(RunKey);
-            return key?.GetValue(RunValue) is string;
+            if (key?.GetValue(RunValue) is not string) return false;
+            // The first byte is 02 for enabled and 03 for disabled; odd means disabled.
+            using var approved = Registry.CurrentUser.OpenSubKey(ApprovedKey);
+            return approved?.GetValue(RunValue) is not byte[] b || b.Length == 0 || (b[0] & 1) == 0;
         }
         set {
-            using var key = Registry.CurrentUser.CreateSubKey(RunKey);
-            if (value) key.SetValue(RunValue, RunCommand);
-            else key.DeleteValue(RunValue, false);
+            using (var key = Registry.CurrentUser.CreateSubKey(RunKey)) {
+                if (value) key.SetValue(RunValue, RunCommand);
+                else key.DeleteValue(RunValue, false);
+            }
+            // Drop any "disabled" mark, so turning it on here isn't overridden by an old Task Manager choice.
+            using var approved = Registry.CurrentUser.OpenSubKey(ApprovedKey, true);
+            approved?.DeleteValue(RunValue, false);
         }
     }
 
-    /// Keeps the login entry pointing at this copy if Tide.exe was moved.
+    /// Keeps the login entry pointing at this copy if Tide.exe was moved. Leaves it alone while it is off,
+    /// including when it was turned off in Task Manager.
     public static void RefreshStartupPath() {
-        if (LaunchAtLogin) LaunchAtLogin = true;
+        if (!LaunchAtLogin) return;
+        using var key = Registry.CurrentUser.CreateSubKey(RunKey);
+        if (key.GetValue(RunValue) as string != RunCommand) key.SetValue(RunValue, RunCommand);
     }
 }

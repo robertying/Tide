@@ -1,5 +1,6 @@
 using System;
 using System.Windows;
+using System.Windows.Threading;
 
 namespace Tide;
 
@@ -9,12 +10,15 @@ public partial class SettingsWindow : Window {
     readonly Settings settings;
     readonly Dimmer dimmer;
     bool loading;
+    /// Saves once changes settle, so dragging the slider doesn't rewrite settings.json on every tick.
+    readonly DispatcherTimer saveTimer = new() { Interval = TimeSpan.FromMilliseconds(400) };
 
     internal SettingsWindow(Settings settings, Dimmer dimmer) {
         this.settings = settings;
         this.dimmer = dimmer;
         InitializeComponent();
         Load();
+        saveTimer.Tick += (_, _) => FlushSave();
 
         EnabledBox.Click += (_, _) => Change(() => settings.Enabled = EnabledBox.IsChecked == true);
         AfterField.ValueChanged += v => Change(() => settings.DimAfter = (int)v);
@@ -34,7 +38,9 @@ public partial class SettingsWindow : Window {
 
         // Keep up with changes made from the tray menu while the window is open.
         dimmer.StatusChanged += Refresh;
-        Closed += (_, _) => dimmer.StatusChanged -= Refresh;
+        Closed += (_, _) => { dimmer.StatusChanged -= Refresh; FlushSave(); };
+        Application.Current.Exit += OnExit;
+        Closed += (_, _) => Application.Current.Exit -= OnExit;
         // A number typed but not yet confirmed would otherwise be lost when the window closes.
         Closing += (_, _) => { AfterField.Commit(); FadeOutField.Commit(); FadeInField.Commit(); };
         Refresh();
@@ -55,9 +61,18 @@ public partial class SettingsWindow : Window {
         if (loading) return;
         apply();
         settings.Clamp();
-        settings.Save();
+        saveTimer.Stop();
+        saveTimer.Start();
         dimmer.SettingsChanged();
         UpdateLabels();
+    }
+
+    void OnExit(object? sender, ExitEventArgs e) => FlushSave();
+
+    void FlushSave() {
+        if (!saveTimer.IsEnabled) return;
+        saveTimer.Stop();
+        settings.Save();
     }
 
     void UpdateLabels() {

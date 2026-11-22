@@ -146,11 +146,17 @@ Game controllers count as activity: Xbox controllers, and others that appear to 
 windows/build.sh
 ```
 
-This produces `windows/build/Tide.exe`, a single self-contained 64-bit Windows executable of about 80 MB. Rerun it after any change.
+This produces `windows/build/Tide.exe`, a single self-contained 64-bit Windows executable of about 80 MB, and prints its SHA-256. Rerun it after any change.
 
 On the PC:
 
-1. Put `Tide.exe` in `%LOCALAPPDATA%\Programs\Tide\` (where per-user apps live), or anywhere else permanent, and run it:
+1. Check that the copy arrived intact: the hash must match the one `build.sh` printed.
+
+   ```powershell
+   (Get-FileHash .\Tide.exe -Algorithm SHA256).Hash
+   ```
+
+2. Put `Tide.exe` in `%LOCALAPPDATA%\Programs\Tide\` (where per-user apps live), or anywhere else permanent, and run it:
 
    ```powershell
    New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\Tide" | Out-Null
@@ -158,8 +164,8 @@ On the PC:
    & "$env:LOCALAPPDATA\Programs\Tide\Tide.exe"
    ```
 
-2. The exe isn't code-signed. If SmartScreen says "Windows protected your PC", choose **More info → Run anyway**. To avoid the warning, right-click the file first, choose **Properties**, and tick **Unblock**.
-3. Tide opens its Settings window. Turn on **Launch at Login** in the menu.
+3. The exe isn't code-signed. If SmartScreen says "Windows protected your PC", choose **More info → Run anyway**. To avoid the warning, right-click the file first, choose **Properties**, and tick **Unblock**.
+4. Tide opens its Settings window. Turn on **Launch at Login** in the menu.
 
 Windows 11 may put the icon in the hidden part of the notification area (the ^ button). Drag it onto the taskbar to keep it in view. Running `Tide.exe` again while it's running just opens its Settings window.
 
@@ -174,7 +180,7 @@ Right-click the tray icon for the menu; left-click opens Settings.
 | Dim Display When Idle | Turns dimming on or off, with its current state underneath, e.g. "Dims after 2 min idle", "Paused until 3:45 PM" or "Not dimming: video playing". |
 | Pause Dimming | Only while dimming is on: **For 1 Hour**, **For 3 Hours**, **Until Tomorrow**, and **Resume Now** while paused. |
 | Settings… | Opens the Settings window. |
-| Launch at Login | Starts Tide when you sign in. Stored as the `Tide` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, so it also shows in Task Manager's **Startup apps**. |
+| Launch at Login | Starts Tide when you sign in. Stored as the `Tide` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, so it also shows in Task Manager's **Startup apps**. Turning it off there shows here as off, and turning it on here overrides that. |
 | Open Log | Opens `%LOCALAPPDATA%\Tide\tide.log` (rotated to `tide.log.1` at 1 MB). It records starts, dims, restores, pauses and why dimming was skipped. |
 | Quit Tide | Restores the screen and quits. |
 
