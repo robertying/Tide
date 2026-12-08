@@ -131,7 +131,7 @@ Tide doesn't dim in these cases, all detected without administrator rights:
 |---|---|
 | A full-screen app, game or presentation is in front | Windows' notification state (`SHQueryUserNotificationState`) |
 | A call, or anything using the camera or microphone | Windows' privacy records of which apps are using them |
-| A video is playing | The system media controls (the ones in the volume pop-up). Music players report themselves as music and don't count. Browsers often don't say, so browser playback counts as video. |
+| A video is playing | An app is keeping the display on, as browsers and video players do while a video plays (the same check as on the Mac), or the system media controls (the ones in the volume pop-up) report video. Music doesn't count. |
 
 Game controllers count as activity: Xbox controllers, and others that appear to Windows as one (XInput). A PlayStation controller only counts when something such as Steam makes it look like an Xbox controller.
 
@@ -200,7 +200,7 @@ Changes apply as soon as you make them, and are stored in `%LOCALAPPDATA%\Tide\s
 ### Troubleshooting
 
 - **It never dims:** check the status line under Dim Display When Idle. "Not dimming: …" names the reason: a full-screen app, video playing, or the camera or microphone in use. An app that keeps the microphone open all the time, such as a voice chat sitting in a channel, counts as a call.
-- **It dims during a video:** the player isn't full-screen and isn't reporting playback to the system media controls. Make the video full-screen, or use **Pause Dimming**.
+- **It dims during a video:** the player isn't full-screen, isn't keeping the display on, and isn't reporting video to the system media controls. Make the video full-screen, or use **Pause Dimming**.
 - **It dims while you play with a controller:** the controller doesn't appear as an Xbox controller (see above).
 
 ### Code layout

@@ -6,7 +6,8 @@ using Windows.Media.Control;
 namespace Tide;
 
 /// Reasons not to dim, all readable without administrator rights: a full-screen app in front,
-/// a camera or microphone in use (calls), or video playing through the system media controls.
+/// a camera or microphone in use (calls), an app keeping the display on (browsers do this while a
+/// video plays, as on the Mac), or video playing through the system media controls.
 sealed class KeepAwake {
     GlobalSystemMediaTransportControlsSessionManager? media;
 
@@ -20,16 +21,24 @@ sealed class KeepAwake {
         if (checkFullScreen && Native.SHQueryUserNotificationState(out int state) == 0 && state is 2 or 3 or 4)
             return "full-screen app";
         if (InUse("webcam") || InUse("microphone")) return "camera or microphone in use";
-        if (VideoPlaying()) return "video playing";
+        if (DisplayRequired() || VideoPlaying()) return "video playing";
         return null;
     }
 
+    /// True while any app holds a display-required power request, which is what browsers take for
+    /// video and not for audio alone. Who holds it can only be read with administrator rights.
+    static bool DisplayRequired() =>
+        Native.CallNtPowerInformation(Native.SystemExecutionState, IntPtr.Zero, 0, out uint state, sizeof(uint)) == 0 &&
+        (state & Native.ES_DISPLAY_REQUIRED) != 0;
+
+    /// Apps that report video as video. Browsers report all playback as music, so they are covered
+    /// by DisplayRequired instead.
     bool VideoPlaying() {
         if (media == null) return false;
         try {
             foreach (var session in media.GetSessions()) {
                 var info = session.GetPlaybackInfo();
-                // Music players report Music; browsers often report nothing, which is treated as video.
+                // Music players report Music, and so do Chrome, Edge and Firefox even for video.
                 if (info.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing &&
                     info.PlaybackType != MediaPlaybackType.Music)
                     return true;

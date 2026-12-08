@@ -33,6 +33,12 @@ static class Native {
     // 2 = a full-screen app is in front, 3 = a full-screen Direct3D game, 4 = presentation mode.
     [DllImport("shell32.dll")] public static extern int SHQueryUserNotificationState(out int state);
 
+    // Level 16 (SystemExecutionState): the combined execution state of all apps' power requests.
+    [DllImport("powrprof.dll")]
+    public static extern uint CallNtPowerInformation(int level, IntPtr input, uint inputLength, out uint output, uint outputLength);
+    public const int SystemExecutionState = 16;
+    public const uint ES_DISPLAY_REQUIRED = 0x2;
+
     [StructLayout(LayoutKind.Sequential)]
     public struct XINPUT_STATE {
         public uint Packet;
